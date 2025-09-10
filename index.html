@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Продвинутая обработка изображений GLSL-шейдерами</title>
+    <style>
+        body { font-family: sans-serif; margin: .5em; background-color: #000; color: #aaa }
+        .container { display: flex; background: #111; box-shadow: 0 0 10px rgba(0,0,0,0.1); }
+        #controls-wrapper {
+            position: sticky;
+            top: 0;
+            left: 0;
+            padding: 1em;
+            max-width: 350px;
+        }
+        .input-group { margin-bottom: 1em; }
+        button { padding: 0.5em 1em; cursor: pointer; }
+        #controls-container { margin-top: 1em; }
+        .control-group { margin-bottom: 1em; font-size: 0.9em; }
+        .control-group label { display: block; margin-bottom: 0.25em; font-weight: bold; }
+        .control-group span { margin-left: 1em; }
+        canvas { 
+            border: 1px solid black; 
+            height: auto;
+        }
+        #error-log { color: rgb(255, 155, 155); margin-top: 1em; white-space: pre-wrap; font-family: monospace; background: #290e0e; padding: 1em; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div id="controls">
+            <div id="controls-wrapper">
+                <div class="input-group">
+                    <label for="image-input">Выберите основное изображение:</label><br>
+                    <input type="file" id="image-input" accept="image/*">
+                </div>
+                <!-- --- НОВОЕ: Контейнер для дополнительных текстур --- -->
+                <div id="texture-controls-container" style="display: none;">
+                    <h4>Дополнительные текстуры:</h4>
+                    <div id="texture-controls"></div>
+                </div>
+                <div class="input-group">
+                    <label for="shader-input">Загрузите GLSL-шейдер (.frag, .glsl):</label><br>
+                    <input type="file" id="shader-input" accept=".frag,.glsl">
+                </div>
+                <div class="input-group">
+                    <button id="process-button">Обработать</button>
+                </div>
+                <div style="margin-top: 1em; display: none;" id="scale-container">
+                    <label for="scale-select">Масштаб:</label>
+                    <select id="scale-select">
+                        <option value="100">100%</option>
+                        <option value="200">200%</option>
+                        <option value="300">300%</option>
+                        <option value="400">400%</option>
+                        <option value="500">500%</option>
+                    </select>
+                </div>
+                <div id="controls-container" style="display: none;">
+                    <h4>Параметры шейдера:</h4>
+                    <div id="uniform-controls"></div>
+                </div>
+                <div id="error-log"></div>
+            </div>
+        </div>
+        <div id="canvas-container">
+            <canvas id="gl-canvas" style="margin-top: 1em;"></canvas>
+        </div>
+    </div>
+
+    <script>
+        // DOM Elements and State
+        const imageInput = document.getElementById('image-input');
+        const shaderInput = document.getElementById('shader-input');
+        const processButton = document.getElementById('process-button');
+        const controlsContainer = document.getElementById('controls-container');
+        const uniformControls = document.getElementById('uniform-controls');
+        const scaleContainer = document.getElementById('scale-container');
+        const scaleSelect = document.getElementById('scale-select');
+        const canvas = document.getElementById('gl-canvas');
+        const errorLog = document.getElementById('error-log');
+        // --- НОВОЕ: DOM-элементы для текстур ---
+        const textureControlsContainer = document.getElementById('texture-controls-container');
+        const textureControls = document.getElementById('texture-controls');
+
+
+        let image = null;
+        let shaderCode = null;
+        let gl, shaderProgram, programInfo, buffers;
+        let frameCount = 0;
+        let userUniforms = {};
+        let parsedParameters = [];
+        let animationFrameId = null;
+
+        // --- НОВОЕ: Состояние для текстур ---
+        let parsedSamplers = [];
+        let textures = {}; // Будет хранить {samplerName: {image, webglTexture}}
+
+        // Event Listeners
+        imageInput.addEventListener('change', e => {
+            const file = e.target.files[0];
+            if (file) image = Object.assign(new Image(), { src: URL.createObjectURL(file) });
+        });
+        shaderInput.addEventListener('change', e => {
+            const file = e.target.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = re => {
+                    shaderCode = re.target.result;
+                    // --- НОВОЕ: Предварительный парсинг для создания инпутов ---
+                    if (shaderCode) {
+                        const preprocessed = preprocessShader(shaderCode);
+                        createTextureControls(preprocessed.samplers);
+                    }
+                };
+                reader.readAsText(file);
+            }
+        });
+        processButton.addEventListener('click', () => {
+            if (!image || !shaderCode) return alert('Пожалуйста, выберите основное изображение и файл шейдера.');
+            if (image.complete) initAndRunWebGL();
+            else image.onload = initAndRunWebGL;
+        });
+        scaleSelect.addEventListener('change', handleScaleChange);
+
+        function logError(message) {
+            console.error(message);
+            errorLog.textContent = message;
+        }
+
+        function preprocessShader(source) {
+            parsedParameters = [];
+            // --- НОВОЕ: Парсинг семплеров ---
+            parsedSamplers = [];
+            const mainSamplerNames = ['Texture', 'Source']; // Имена для основного семплера, которые нужно игнорировать
+
+            // Регулярка для параметров
+            const pragmaRegex = /#pragma\s+parameter\s+([\w\d_]+)\s+"([^"]+)"\s+([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)/g;
+            let match;
+            while ((match = pragmaRegex.exec(source)) !== null) {
+                if (match[1].startsWith('bogus_')) continue;
+                parsedParameters.push({
+                    name: match[1], description: match[2], defaultValue: parseFloat(match[3]),
+                    minValue: parseFloat(match[4]), maxValue: parseFloat(match[5]), step: parseFloat(match[6]),
+                });
+            }
+
+            // --- НОВОЕ: Регулярка для семплеров ---
+            const samplerRegex = /uniform\s+sampler2D\s+([\w\d_]+)\s*;/g;
+            while ((match = samplerRegex.exec(source)) !== null) {
+                const samplerName = match[1];
+                if (!mainSamplerNames.includes(samplerName) && !parsedSamplers.includes(samplerName)) {
+                    parsedSamplers.push(samplerName);
+                }
+            }
+            
+            let cleanedSource = source
+                .replace(/#pragma.*/g, '')
+                .replace(/^#version.*/gm, '');
+
+            let header = "#version 100\n";
+            header += "precision highp float;\n"; // Добавим точность по умолчанию
+            header += "#define PARAMETER_UNIFORM 1\n";
+
+            cleanedSource = header + cleanedSource.trim();
+
+            const vertexTag = '#if defined(VERTEX)';
+            const fragmentTag = '#elif defined(FRAGMENT)';
+            const endTag = '#endif';
+            const vertexStart = cleanedSource.indexOf(vertexTag);
+            const fragmentStart = cleanedSource.indexOf(fragmentTag);
+
+            if (vertexStart === -1 || fragmentStart === -1) {
+                // --- ИЗМЕНЕНО: Возвращаем и семплеры ---
+                return { vsSource: `...`, fsSource: cleanedSource, samplers: parsedSamplers }; 
+            }
+            
+            const endIfStart = cleanedSource.lastIndexOf(endTag);
+            const commonHeader = cleanedSource.substring(0, vertexStart);
+            const vsBody = cleanedSource.substring(vertexStart + vertexTag.length, fragmentStart);
+            let fsBody = cleanedSource.substring(fragmentStart + fragmentTag.length, endIfStart);
+            
+            if (fsBody.includes('fwidth')) {
+                fsBody = '#extension GL_OES_standard_derivatives : enable\n' + fsBody;
+            }
+
+            // --- ИЗМЕНЕНО: Возвращаем и семплеры ---
+            return { vsSource: commonHeader + vsBody, fsSource: commonHeader + fsBody, samplers: parsedSamplers };
+        }
+
+        // --- НОВОЕ: Функция для создания файловых инпутов для текстур ---
+        function createTextureControls(samplerNames) {
+            textureControls.innerHTML = '';
+            if (samplerNames.length === 0) {
+                textureControlsContainer.style.display = 'none';
+                return;
+            }
+
+            samplerNames.forEach(name => {
+                const group = document.createElement('div');
+                group.className = 'input-group';
+                
+                const label = document.createElement('label');
+                label.textContent = `Текстура для '${name}':`;
+                
+                const input = document.createElement('input');
+                input.type = 'file';
+                input.accept = 'image/*';
+                input.dataset.samplerName = name; // Сохраняем имя семплера
+
+                group.appendChild(label);
+                group.appendChild(input);
+                textureControls.appendChild(group);
+            });
+            textureControlsContainer.style.display = 'block';
+        }
+
+        // --- НОВОЕ: Функция для загрузки всех требуемых изображений ---
+        function loadRequiredImages() {
+            const promises = [];
+            
+            // Основное изображение
+            textures['Texture'] = { image: image, webglTexture: null };
+
+            // Дополнительные изображения
+            document.querySelectorAll('#texture-controls input[type="file"]').forEach(input => {
+                const samplerName = input.dataset.samplerName;
+                const file = input.files[0];
+
+                if (file) {
+                    const promise = new Promise((resolve, reject) => {
+                        const extraImage = new Image();
+                        extraImage.onload = () => {
+                            textures[samplerName] = { image: extraImage, webglTexture: null };
+                            resolve();
+                        };
+                        extraImage.onerror = reject;
+                        extraImage.src = URL.createObjectURL(file);
+                    });
+                    promises.push(promise);
+                } else {
+                    // Если файл не выбран, отклоняем Promise, чтобы остановить обработку
+                    promises.push(Promise.reject(`Не выбрана текстура для '${samplerName}'`));
+                }
+            });
+
+            return Promise.all(promises);
+        }
+
+        async function initAndRunWebGL() {
+            if (animationFrameId) cancelAnimationFrame(animationFrameId);
+            errorLog.textContent = '';
+            processButton.disabled = true;
+
+            try {
+                // --- ИЗМЕНЕНО: Ждем загрузки всех изображений ---
+                await loadRequiredImages();
+            } catch (error) {
+                logError(error);
+                processButton.disabled = false;
+                return;
+            }
+            
+            gl = canvas.getContext('webgl', { preserveDrawingBuffer: true });
+            if (!gl) return logError('WebGL не поддерживается в вашем браузере.');
+            
+            const ext = gl.getExtension('OES_standard_derivatives');
+            if (!ext) {
+                return logError('Ваш браузер не поддерживает OES_standard_derivatives.');
+            }
+
+            handleScaleChange();
+            // --- ИЗМЕНЕНО: Используем уже распарсенные семплеры ---
+            const { vsSource, fsSource } = preprocessShader(shaderCode);
+            shaderProgram = initShaderProgram(gl, vsSource, fsSource);
+            if (!shaderProgram) {
+                processButton.disabled = false;
+                return;
+            }
+
+            programInfo = { program: shaderProgram, attribLocations: {}, uniformLocations: {} };
+            programInfo.attribLocations.vertexPosition = gl.getAttribLocation(shaderProgram, 'VertexCoord') ?? gl.getAttribLocation(shaderProgram, 'aVertexPosition');
+            programInfo.attribLocations.textureCoord = gl.getAttribLocation(shaderProgram, 'TexCoord') ?? gl.getAttribLocation(shaderProgram, 'aTextureCoord');
+            
+            // --- ИЗМЕНЕНО: Ищем uniform-ы для всех текстур ---
+            const uniforms = ['MVPMatrix', 'OutputSize', 'TextureSize', 'InputSize', 'FrameCount', 'FrameDirection'];
+            Object.keys(textures).forEach(samplerName => uniforms.push(samplerName)); // 'Texture', 'noise1', etc.
+            parsedSamplers.forEach(samplerName => uniforms.push(samplerName)); // Убедимся, что все семплеры есть
+            parsedParameters.forEach(p => uniforms.push(p.name));
+            
+            // Убираем дубликаты
+            [...new Set(uniforms)].forEach(u => programInfo.uniformLocations[u] = gl.getUniformLocation(shaderProgram, u));
+
+            buffers = initBuffers(gl);
+            
+            // --- ИЗМЕНЕНО: Создаем WebGL текстуры для всех загруженных изображений ---
+            for(const samplerName in textures) {
+                textures[samplerName].webglTexture = loadTexture(gl, textures[samplerName].image);
+            }
+            
+            createUniformControls();
+            controlsContainer.style.display = parsedParameters.length > 0 ? 'block' : 'none';
+            scaleContainer.style.display = 'block';
+
+            frameCount = 0;
+            processButton.disabled = false;
+            render();
+        }
+        
+        function createUniformControls() {
+            uniformControls.innerHTML = '';
+            userUniforms = {};
+            if (parsedParameters.length === 0) return;
+
+            parsedParameters.forEach(param => {
+                const group = document.createElement('div');
+                group.className = 'control-group';
+                const label = document.createElement('label');
+                label.textContent = param.description;
+                const slider = document.createElement('input');
+                slider.type = 'range';
+                slider.min = param.minValue;
+                slider.max = param.maxValue;
+                slider.step = param.step;
+                slider.value = param.defaultValue;
+                const valueSpan = document.createElement('span');
+                const precision = Math.max(2, (param.step.toString().split('.')[1] || '').length);
+                valueSpan.textContent = param.defaultValue.toFixed(precision);
+
+                userUniforms[param.name] = { location: programInfo.uniformLocations[param.name], value: param.defaultValue };
+
+                slider.addEventListener('input', e => {
+                    const value = parseFloat(e.target.value);
+                    userUniforms[param.name].value = value;
+                    valueSpan.textContent = value.toFixed(precision);
+                });
+
+                group.appendChild(label);
+                group.appendChild(slider);
+                group.appendChild(valueSpan);
+                uniformControls.appendChild(group);
+            });
+        }
+
+        function drawScene(gl, programInfo, buffers) {
+            gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+            gl.useProgram(programInfo.program);
+            
+            const identityMatrix = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+            gl.uniformMatrix4fv(programInfo.uniformLocations['MVPMatrix'], false, identityMatrix);
+            gl.uniform2f(programInfo.uniformLocations['OutputSize'], gl.canvas.width, gl.canvas.height);
+            gl.uniform2f(programInfo.uniformLocations['TextureSize'], image.width, image.height);
+            gl.uniform2f(programInfo.uniformLocations['InputSize'], image.width, image.height);
+            gl.uniform1i(programInfo.uniformLocations['FrameCount'], frameCount);
+            gl.uniform1i(programInfo.uniformLocations['FrameDirection'], 1);
+
+            for (const [name, data] of Object.entries(userUniforms)) {
+                if(data.location) gl.uniform1f(data.location, data.value);
+            }
+            
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffers.position);
+            gl.vertexAttribPointer(programInfo.attribLocations.vertexPosition, 2, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(programInfo.attribLocations.vertexPosition);
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffers.textureCoord);
+            gl.vertexAttribPointer(programInfo.attribLocations.textureCoord, 2, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(programInfo.attribLocations.textureCoord);
+            
+            // --- ИЗМЕНЕНО: Привязываем все текстуры к разным юнитам ---
+            let textureUnit = 0;
+            const samplerNames = ['Texture', ...parsedSamplers];
+            samplerNames.forEach(samplerName => {
+                if (textures[samplerName] && textures[samplerName].webglTexture && programInfo.uniformLocations[samplerName]) {
+                    gl.activeTexture(gl.TEXTURE0 + textureUnit);
+                    gl.bindTexture(gl.TEXTURE_2D, textures[samplerName].webglTexture);
+                    gl.uniform1i(programInfo.uniformLocations[samplerName], textureUnit);
+                    textureUnit++;
+                }
+            });
+
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+
+        function render() {
+            drawScene(gl, programInfo, buffers);
+            frameCount++;
+            animationFrameId = requestAnimationFrame(render);
+        }
+
+        // --- Вспомогательные функции ---
+        function handleScaleChange() { if (!image || !gl) return; const scale = parseInt(scaleSelect.value, 10) / 100; canvas.width = Math.round(image.width * scale); canvas.height = Math.round(image.height * scale); }
+        function initShaderProgram(gl, vsSource, fsSource) { const vertexShader = loadShader(gl, gl.VERTEX_SHADER, vsSource); const fragmentShader = loadShader(gl, gl.FRAGMENT_SHADER, fsSource); if (!vertexShader || !fragmentShader) return null; const shaderProgram = gl.createProgram(); gl.attachShader(shaderProgram, vertexShader); gl.attachShader(shaderProgram, fragmentShader); gl.linkProgram(shaderProgram); if (!gl.getProgramParameter(shaderProgram, gl.LINK_STATUS)) { logError('Не удалось инициализировать шейдерную программу: ' + gl.getProgramInfoLog(shaderProgram)); return null; } return shaderProgram; }
+        function loadShader(gl, type, source) { const shader = gl.createShader(type); gl.shaderSource(shader, source); gl.compileShader(shader); if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) { logError(`Ошибка компиляции ${type === gl.VERTEX_SHADER ? 'вершинного' : 'фрагментного'} шейдера: \n` + gl.getShaderInfoLog(shader)); gl.deleteShader(shader); return null; } return shader; }
+        function initBuffers(gl) { const positionBuffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, 1, 1, 1, -1, -1, 1, -1]), gl.STATIC_DRAW); const textureCoordBuffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, textureCoordBuffer); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 1, 1, 1, 0, 0, 1, 0]), gl.STATIC_DRAW); return { position: positionBuffer, textureCoord: textureCoordBuffer }; }
+        function loadTexture(gl, imageSource) { const texture = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, texture); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, imageSource); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); return texture; }
+    </script>
+</body>
+</html>
